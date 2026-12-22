@@ -393,12 +393,22 @@ ok_outside, reason_outside = season_package_gate(
     [make_entry(1)],
     [{"source_name": "Show.S01E01.ass"}, {"source_name": "Show.S01E05.ass"}],
 )
-check("门槛：集数不在入库集数内被拒", not ok_outside and "不匹配" in reason_outside, reason_outside)
+check("门槛：交集 <2 集被拒", not ok_outside and "交集不足" in reason_outside, reason_outside)
 ok_partial, _ = season_package_gate(
     [make_entry(1), make_entry(2), make_entry(3)],
     [{"source_name": "Show.S01E01.ass"}, {"source_name": "Show.S01E03.ass"}],
 )
 check("门槛：部分覆盖（包只有部分集）通过", ok_partial)
+ok_subset_batch, reason_subset_batch = season_package_gate(
+    [make_entry(i) for i in range(1, 6)],
+    [{"source_name": f"Show.S01E{i:02d}.ass"} for i in range(1, 14)],
+)
+check("门槛：只入库 E01-E05 + 13 集整季包 → 通过（多余集数不拒绝）", ok_subset_batch and not reason_subset_batch, reason_subset_batch)
+ok_extra_eps, _ = season_package_gate(
+    [make_entry(1), make_entry(2)],
+    [{"source_name": "Show.S01E01.ass"}, {"source_name": "Show.S01E02.ass"}, {"source_name": "Show.S01E13.ass"}],
+)
+check("门槛：交集 2 集 + 包内多 1 集 → 通过", ok_extra_eps)
 
 print()
 print("2) store_cache：拒绝单集 / 多集正常写 manifest 且 item 带 episode")
@@ -662,6 +672,33 @@ check(
 )
 check("写盘调用一次", len(owner_f.write_calls) == 1, str(len(owner_f.write_calls)))
 check("候选搜索用了 season scope", (service_f.search_calls or [{}])[0].get("scope") == "season")
+
+# 只入库 E01-E05，但整季包有 13 集 → 放宽后仍按整季包写入，只写匹配到的 5 集
+downloads_13 = [
+    {"provider": "subhd", "source_name": "Angel.Beats.S01.Complete.zip",
+     "content": "|".join(f"Show.S01E{i:02d}.ass" for i in range(1, 14)).encode("utf-8"),
+     "result": results_multi[0]}
+]
+data_dir = fresh_dir("package_partial_batch")
+owner_g, logger_g, write_g, season_g, service_g = build_stack(
+    data_dir,
+    online_service=FakeOnlineService(results_multi, downloads_13),
+)
+entries_g = [make_entry(i) for i in range(1, 6)]
+package_partial = season_g.search_write_package(entries_g)
+check("E01-E05 入库 + 13 集整季包 → written", package_partial.get("status") == "written", str(package_partial.get("reason")))
+check(
+    "只写匹配到的 e01-e05",
+    sorted((package_partial.get("written_by_target") or {}).keys()) == ["e01", "e02", "e03", "e04", "e05"],
+    str(sorted((package_partial.get("written_by_target") or {}).keys())),
+)
+partial_manifest = season_g.cache_dir(season_g.cache_key(entries_g[0])) / "manifest.json"
+partial_saved = json.loads(partial_manifest.read_text(encoding="utf-8")) if partial_manifest.is_file() else {}
+check(
+    "整季包完整缓存 13 集",
+    sorted(int(item.get("episode") or 0) for item in partial_saved.get("items") or []) == list(range(1, 14)),
+    str([item.get("episode") for item in partial_saved.get("items") or []]),
+)
 
 print()
 print("7) 迅雷源：垃圾条目过滤 / 内容校验 / 时长与 CID 排序 / 同名去重")

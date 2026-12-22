@@ -108,7 +108,7 @@ def episode_number_for_prepared_item(item: Any) -> int:
 
 
 def season_package_gate(entries: List[Dict[str, Any]], prepared_uploads: List[Dict[str, Any]]) -> Tuple[bool, str]:
-    """整季包判定门槛：≥2 个不同集数，且集数落在本次入库 entries 的集数集合内。"""
+    """整季包判定门槛：≥2 个不同集数，且与本次入库 entries 集数的交集 ≥2（多余集数不拒绝）。"""
     episodes = sorted(
         {
             episode
@@ -128,9 +128,12 @@ def season_package_gate(entries: List[Dict[str, Any]], prepared_uploads: List[Di
             episode = 0
         if episode > 0:
             entry_episodes.add(episode)
-    if entry_episodes and not set(episodes) <= entry_episodes:
-        outside = sorted(set(episodes) - entry_episodes)
-        return False, f"候选整季包集数与当前入库集数不匹配（多出 {len(outside)} 集），拒绝按整季包写入"
+    if entry_episodes:
+        # 只要求交集 ≥2 集：部分集数入库（如只选 E01-E05 批量匹配）时整季包仍可用，
+        # 包内多余集数不拒绝（写盘仍只按集号写匹配到的 entry）。
+        overlap = sorted(set(episodes) & entry_episodes)
+        if len(overlap) < SEASON_PACKAGE_MIN_EPISODES:
+            return False, f"候选整季包与当前入库集数交集不足（仅 {len(overlap)} 集），拒绝按整季包写入"
     return True, ""
 
 

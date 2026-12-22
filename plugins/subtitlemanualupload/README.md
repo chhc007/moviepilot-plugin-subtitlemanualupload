@@ -12,7 +12,7 @@ MoviePilot V2 字幕管理插件，脱胎自 [ChineseSubFinder](https://github.c
 
 - **整季包防「单集套娃」**（《天使的心跳！》S01 13 集全写成同一个 `天使的心跳 (12).ass`）：
   - 根因：迅雷单集结果被当整季包写缓存（manifest items 只有 1 个文件），其余 12 集走 `write_from_cache` → `suggest_target` 无集号线索 → 位置兜底把同一文件塞给每一集。
-  - 现加**整季包判定门槛**：解析出的字幕必须能映射到 **≥2 个不同集数**、且集数落在本次入库 entries 的集数集合内。
+  - 现加**整季包判定门槛**：解析出的字幕必须能映射到 **≥2 个不同集数**、且与本次入库 entries 集数的**交集 ≥2**（交集 <2 拒绝；多余集数不拒绝——只选 E01-E05 批量匹配时 13 集整季包仍可用，写盘只写匹配到的 entry）。
     - `store_cache()` 不达门槛不写 manifest；manifest 增加 `subtitle_count` / `episode_count`，每个 item 带 `episode`（从 `source_name` / `online_title` 提取，提不出填 0）与 `episode_hints`。
     - `load_cache()` 校验 manifest 与 item 集号覆盖：**历史坏缓存**（单文件 manifest、items < 2、只有 1 个不同集数、无可用集号）一律返回 `None`，不再使用。
     - `search_write_package()` 候选下载解析后先过门槛，不合格记「候选非整季包（仅 1 集），拒绝按整季包写入」，**不写缓存、不写盘**，继续下一个候选。
