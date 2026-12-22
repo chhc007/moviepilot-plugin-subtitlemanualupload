@@ -8,6 +8,29 @@ MoviePilot V2 字幕管理插件，脱胎自 [ChineseSubFinder](https://github.c
 
 详细配置、额外 STRM 实时监控和字幕写入说明见：[功能使用教学](../../docs/SubtitleManualUpload功能使用教学.md)。
 
+## v0.1.98 更新
+
+- **整季包防「单集套娃」**（《天使的心跳！》S01 13 集全写成同一个 `天使的心跳 (12).ass`）：
+  - 根因：迅雷单集结果被当整季包写缓存（manifest items 只有 1 个文件），其余 12 集走 `write_from_cache` → `suggest_target` 无集号线索 → 位置兜底把同一文件塞给每一集。
+  - 现加**整季包判定门槛**：解析出的字幕必须能映射到 **≥2 个不同集数**、且集数落在本次入库 entries 的集数集合内。
+    - `store_cache()` 不达门槛不写 manifest；manifest 增加 `subtitle_count` / `episode_count`，每个 item 带 `episode`（从 `source_name` / `online_title` 提取，提不出填 0）与 `episode_hints`。
+    - `load_cache()` 校验 manifest 与 item 集号覆盖：**历史坏缓存**（单文件 manifest、items < 2、只有 1 个不同集数、无可用集号）一律返回 `None`，不再使用。
+    - `search_write_package()` 候选下载解析后先过门槛，不合格记「候选非整季包（仅 1 集），拒绝按整季包写入」，**不写缓存、不写盘**，继续下一个候选。
+    - `write_prepared_uploads_for_entries()` 对明确带集号且与目标 entry 集数不一致的 item 直接拒绝写入（`rejected_count`）。
+    - `prepared_items_for_targets()` / `auto_fill_missing_targets()` 对带明确集号的 item 只按集号映射（`episode_locked`），**禁止位置兜底**。
+  - 真整季包（13 集文件拆分写各集）、部分覆盖（包只有部分集）与单集自动流程行为不变。
+- **迅雷影音源质量过滤与校验**：
+  - `_build_results()` 过滤 `languages` 只有「未知语言」/为空、`duration <= 0`、标题损坏的垃圾条目。
+  - `download()` 解码后校验可解析性：ASS/SSA 须有 `[Events]`（或 `[V4+ Styles]`）段 + 至少 1 条 `Dialogue:`；SRT 至少 1 条 `-->` 时间轴；坏文件抛 `ValueError("迅雷影音字幕文件损坏或格式异常")`，不再当成功返回。
+  - 排序增强：本地视频有 ffprobe 时长时比较 `duration/1000`（差 ≤10s `+12` 标注「时长吻合」，差 >180s `-25`）；同名多 CID 去重取（CID 命中 > 时长更近 > 语言已知）那条，CID 命中仍最高优先。
+- **SubHD 搜索页卡片解析修复 + 公众号验证提示**：
+  - 新版搜索页每个 `/a/<sid>` 卡片两个锚点（剧名锚 + 副标题锚），改为按 sid 聚合：展示 `title` 优先副标题，身份校验用「剧名锚 + 副标题」合并文本。
+  - `matcher` 修正「无集号标题判季集不匹配」「英文副标题判剧名身份不匹配」：无集号候选 = 可适用于该季（明确季冲突仍拒绝）、合集范围（`01-13` / `全集` / `全13话`）算 include、单集号仍精确匹配。
+  - 实测 fixture（Angel Beats 搜索页）解析出 6 条，含 `Sx04aI` / `31tJuW` / `RHhP0e` / `kQo4vK`，无重复 sid。
+  - 下载捕获 `wechatRequired`（HTTP 403 / `json.wechatRequired=true` / `msg` 含「公众号」）时抛明确中文提示（含公众号验证说明与 `https://subhd.tv/a/<sid>` 页面链接）；`status()` 标注「下载需公众号验证，可手动跳转」。
+- **关键词去标点归一化**：`build_search_keywords()` 对含全角/半角标点的标题追加去标点变体（天使的心跳！→ 天使的心跳），排在原关键词之后，总长控制在 8 个以内。
+- **跨源排序保守增强**：provider 权重小幅加分（assrt `+5` / subhd `+3` / thunder `+2` / opensubtitles `0`）+ season/batch scope 下合集包（`episode=0` 且标题含季范围/全集标识）加权 `+8`，只作用于排序 key，不改既有评分与身份校验。
+
 ## v0.1.97 更新
 
 - **修复「已有中文字幕时弹幕联动也不触发」**（弹幕与字幕解耦）：
