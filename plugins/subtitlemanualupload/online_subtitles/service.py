@@ -161,7 +161,7 @@ class OnlineSubtitleSearchService:
                 _provider_priority(item),
                 _identity_priority(item),
                 _language_priority(item),
-                item.score,
+                _cross_source_sort_score(item, scope),
                 item.title,
             ),
             reverse=True,

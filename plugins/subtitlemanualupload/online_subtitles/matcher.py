@@ -18,6 +18,46 @@ from .keyword_builder import (
 from .language import _guess_language_label
 
 
+_EPISODE_SPAN_RE = re.compile(
+    r"(?<![\dA-Za-z])(?:ep|e)?0*(\d{1,3})\s*[-~～—]\s*(?:ep|e)?0*(\d{1,3})(?![\dA-Za-z])",
+    re.I,
+)
+_FULL_SERIES_RE = re.compile(r"全集|合集|全\s*(\d{1,3})\s*[集话話]|complete|season\s*pack", re.I)
+_EXPLICIT_SEASON_PATTERNS = (
+    re.compile(r"(?i)\bS0?(\d{1,2})(?!\d)"),
+    re.compile(r"(?i)\bSeason\s*0?(\d{1,2})\b"),
+    re.compile(r"第\s*(\d{1,2})\s*季"),
+)
+
+
+def _collection_episode_range(text: str) -> Optional[Tuple[int, int]]:
+    """合集/范围集号（01-13 / 全集 / 全13话）→ (start, end)；不是合集返回 None。"""
+    value = text or ""
+    match = _EPISODE_SPAN_RE.search(value)
+    if match:
+        start, end = int(match.group(1)), int(match.group(2))
+        if start and end and end > start and end <= 999:
+            return start, end
+    full = _FULL_SERIES_RE.search(value)
+    if full:
+        count = int(full.group(1) or 0)
+        return (1, count) if count > 0 else (1, 999)
+    return None
+
+
+def _explicit_seasons_in_text(text: str) -> set[int]:
+    seasons: set[int] = set()
+    value = text or ""
+    for pattern in _EXPLICIT_SEASON_PATTERNS:
+        seasons.update(int(match.group(1)) for match in pattern.finditer(value))
+    return seasons
+
+
+def _season_from_text(text: str) -> int:
+    seasons = sorted(_explicit_seasons_in_text(text))
+    return seasons[0] if len(seasons) == 1 else 0
+
+
 def _episode_from_text(value: str) -> Optional[Tuple[int, int]]:
     text = value or ""
     patterns = [
@@ -83,6 +123,37 @@ def _identity_priority(item: Any) -> int:
     }.get(item.identity_status or "", 0)
 
 
+# 跨源排序小幅加分：只做微调，不颠覆既有 provider 优先级/身份校验
+_PROVIDER_SCORE_BONUS = {
+    "assrt": 5,
+    "subhd": 3,
+    "thunder": 2,
+    "opensubtitles": 0,
+}
+_COLLECTION_PACKAGE_BONUS = 8
+
+
+def _is_collection_package_item(item: Any) -> bool:
+    """合集包结果：episode=0 且标题含季范围/全集标识（01-13、全集、全13话等）。"""
+    if _safe_int(getattr(item, "episode", 0), 0):
+        return False
+    title = str(getattr(item, "title", "") or "")
+    if not title:
+        return False
+    if _collection_episode_range(title):
+        return True
+    return bool(re.search(r"全集|合集|complete|season\s*pack", title, re.I))
+
+
+def _cross_source_sort_score(item: Any, scope: str = "") -> int:
+    """跨源排序用分数：provider 权重微调 + 季/批量 scope 下合集包加权。"""
+    score = _safe_int(getattr(item, "score", 0), 0)
+    score += _PROVIDER_SCORE_BONUS.get(str(getattr(item, "provider", "") or ""), 0)
+    if str(scope or "").lower() in {"season", "batch"} and _is_collection_package_item(item):
+        score += _COLLECTION_PACKAGE_BONUS
+    return score
+
+
 def _target_year_from_targets(targets: List[Dict[str, Any]]) -> int:
     for target in targets or []:
         for field in ["year", "title", "basename", "filename", "path"]:
@@ -129,6 +200,11 @@ def _episode_include_for_title(title: str, target_episode: int) -> Tuple[bool, b
     if not target_episode:
         return True, False
     text = title or ""
+    span = _collection_episode_range(text)
+    if span:
+        # 合集范围（01-13 / 全集 / 全13话）：范围内任一集都算命中
+        start, end = span
+        return (start <= target_episode <= end), True
     tag_re = re.compile(r"(?i)(S\d{1,2}\s*(?:E|EP)\d{1,3})|(\bEP?\d{1,3}\b)|(第\s*\d+\s*[集话話])")
     has_tag = bool(tag_re.search(text))
     tokens = [
@@ -343,8 +419,26 @@ def _assess_result_match(
 
     episode_ok = False
     episode_required = any(int(target.get("episode") or 0) for target in targets or [])
-    hint = _episode_from_text(haystack)
-    if hint:
+    target_seasons = {
+        int(target.get("season") or 0)
+        for target in targets or []
+        if int(target.get("season") or 0)
+    }
+    explicit_seasons = _explicit_seasons_in_text(haystack)
+    season_conflict = bool(target_seasons and explicit_seasons and not (target_seasons & explicit_seasons))
+    episode_span = _collection_episode_range(haystack)
+    hint = None if episode_span else _episode_from_text(haystack)
+    if episode_span:
+        # 合集范围（01-13 / 全集 / 全13话）：范围内任一集都算命中
+        span_start, span_end = episode_span
+        for target in targets or []:
+            target_episode = int(target.get("episode") or 0)
+            if target_episode and span_start <= target_episode <= span_end and not season_conflict:
+                episode_ok = True
+                score += 14
+                reasons.append("合集范围覆盖")
+                break
+    elif hint:
         season, episode = hint
         for target in targets or []:
             target_season = int(target.get("season") or 0)
@@ -360,6 +454,10 @@ def _assess_result_match(
         reasons.append("季一致")
     elif not episode_required:
         episode_ok = True
+    elif title_matched and not season_conflict:
+        # 候选无季集标记（如 SubHD 卡片只有剧名/描述）：适用于该季，不判「季集不匹配」
+        episode_ok = True
+        reasons.append("无集号按整季适用")
 
     media_type = next((str(target.get("media_type") or "") for target in targets or [] if target.get("media_type")), "")
     if media_type == "tv" and not series_matched and not metadata_matched:

@@ -8,6 +8,43 @@ from ..models import *  # noqa: F401,F403
 from ..shared import *  # noqa: F401,F403
 from .base import BaseSubtitleProvider, _subhd_manual_url
 
+# SubHD 搜索结果卡片容器（搜索页每个 sid 一张卡片；详情页无此标记时回退窗口裁剪）
+_SUBHD_CARD_MARKER = '<div class="bg-white shadow-sm rounded-3 mb-4">'
+
+
+def _has_meaningful_text(value: Any) -> bool:
+    return bool(re.search(r"[0-9A-Za-z\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]", str(value or "")))
+
+
+def _subhd_format_from_card(window_text: str) -> str:
+    """卡片文本里的格式标记（HTML 里是 <span>ASS</span>，无点号，_guess_subtitle_format 认不出）。"""
+    plain = _strip_tags(window_text or "").upper()
+    found = []
+    for token in ("ASS", "SSA", "SRT", "VTT", "SUP", "PGS", "SUB"):
+        if re.search(rf"(?<![A-Z]){token}(?![A-Z])", plain):
+            found.append(token)
+    return " / ".join(found)
+
+
+def _subhd_wechat_required_text(text: str) -> bool:
+    return bool(re.search(r"wechatRequired|公众号", str(text or ""), re.I))
+
+
+def _subhd_wechat_required(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if data.get("wechatRequired") is True:
+        return True
+    return "公众号" in str(data.get("msg") or "")
+
+
+def _subhd_wechat_message(page_url: str) -> str:
+    return (
+        "SubHD 下载需公众号验证（wechatRequired）：请打开 SubHD 页面手动验证后下载，"
+        f"页面链接 {page_url}"
+    )
+
+
 class SubHDProvider(BaseSubtitleProvider):
     provider_id = "subhd"
     display_name = "SubHD"
@@ -15,7 +52,7 @@ class SubHDProvider(BaseSubtitleProvider):
 
     def status(self) -> Dict[str, Any]:
         status = super().status()
-        status["message"] = "使用豆瓣 ID 或标题自动搜索，必要时自动处理下载验证码"
+        status["message"] = "使用豆瓣 ID 或标题自动搜索，必要时自动处理下载验证码；下载需公众号验证，可手动跳转"
         return status
 
     def manual_url(self, keyword: str) -> str:
@@ -206,32 +243,61 @@ class SubHDProvider(BaseSubtitleProvider):
     ) -> List[OnlineSubtitleResult]:
         results: List[OnlineSubtitleResult] = []
         target_episode = _target_episode_from_targets(targets)
+        # 按 /a/<sid> 卡片聚合：搜索页每个 sid 会出现多个锚点（剧名锚 + 副标题锚）
+        groups: Dict[str, Dict[str, Any]] = {}
         for match in re.finditer(r'<a[^>]+href=["\'](/a/([A-Za-z0-9_-]+))["\'][^>]*>(.*?)</a>', text or "", flags=re.I | re.S):
             href, sid, raw_title = match.groups()
-            title = _strip_tags(raw_title) or f"SubHD 字幕 {sid}"
+            anchor_text = re.sub(r"\s+", " ", _strip_tags(raw_title)).strip()
+            group = groups.get(sid)
+            if group is None:
+                group = {"sid": sid, "href": href, "anchor_texts": [], "start": match.start(), "end": match.end()}
+                groups[sid] = group
+            if anchor_text and anchor_text not in group["anchor_texts"]:
+                group["anchor_texts"].append(anchor_text)
+            group["end"] = match.end()
+
+        for sid, group in groups.items():
+            anchor_texts: List[str] = [str(value) for value in group["anchor_texts"]]
+            series_title = anchor_texts[0] if anchor_texts else ""
+            subtitle_title = next(
+                (
+                    value
+                    for value in anchor_texts[1:]
+                    if _has_meaningful_text(value) and value != series_title
+                ),
+                "",
+            )
+            display_title = subtitle_title or series_title or f"SubHD 字幕 {sid}"
+            # 身份校验用「剧名锚 + 副标题」合并文本；展示 title 优先副标题
+            identity_text = " ".join(value for value in (series_title, subtitle_title) if value) or display_title
             if target_episode:
-                include, _ = _episode_include_for_title(title, target_episode)
+                include, _ = _episode_include_for_title(identity_text, target_episode)
                 if not include:
                     continue
-            season, episode = _episode_from_text(title) or (0, 0)
-            assessment = _assess_result_match(title=title, keyword=match_keyword, targets=targets)
+            span = _collection_episode_range(identity_text)
+            if span:
+                # 合集范围（01-13 / 全集）→ 不指定单一集号，season 尽量识别
+                season, episode = _season_from_text(identity_text), 0
+            else:
+                season, episode = _episode_from_text(display_title) or (0, 0)
+            assessment = _assess_result_match(title=identity_text, keyword=match_keyword, targets=targets)
             if assessment["identity_status"] == "failed" and targets:
                 continue
-            window_start = max(0, match.start() - 700)
-            window_end = min(len(text or ""), match.end() + 300)
-            language_text = f"{title} {_strip_tags((text or '')[window_start:window_end])}"
-            page = urljoin(self.root_url, href)
+            window_text = self._anchor_window_text(text or "", group["start"], group["end"])
+            language_text = f"{identity_text} {window_text}"
+            subtitle_format = _guess_subtitle_format(language_text) or _subhd_format_from_card(window_text)
+            page = urljoin(self.root_url, group["href"])
             results.append(
                 OnlineSubtitleResult(
                     provider=self.provider_id,
                     provider_label=self.display_name,
                     result_id=sid,
-                    title=title,
+                    title=display_title,
                     page_url=page,
                     download_url=f"subhd-page:{page}",
                     language=_guess_language_label(language_text),
                     language_category=_language_category_from_text(language_text),
-                    format=_guess_subtitle_format(language_text),
+                    format=subtitle_format,
                     season=season,
                     episode=episode,
                     score=assessment["score"] + 10,
@@ -244,6 +310,20 @@ class SubHDProvider(BaseSubtitleProvider):
                 )
             )
         return _dedupe_results(results)
+
+    @staticmethod
+    def _anchor_window_text(text: str, start: int, end: int) -> str:
+        """取锚点所在卡片的文本窗口（按卡片标记裁剪，避免串到相邻卡片）。"""
+        source = text or ""
+        head = source[max(0, start - 300):start]
+        marker_index = head.rfind(_SUBHD_CARD_MARKER)
+        if marker_index >= 0:
+            head = head[marker_index:]
+        tail = source[end:end + 1200]
+        next_index = tail.find(_SUBHD_CARD_MARKER)
+        if next_index >= 0:
+            tail = tail[:next_index]
+        return f"{head} {tail}"
 
     def _resolve_imdb(self, imdb_id: str) -> str:
         imdb = _normalize_imdb_tt(imdb_id)
@@ -341,6 +421,15 @@ class SubHDProvider(BaseSubtitleProvider):
                 logger.info("[SubtitleManualUpload] SubHD 下载候选链接失败 host=%s error=%s", _host(file_url), exc)
         return None
 
+    def _post_down_api(self, api_url: str, payload: Dict[str, Any], *, down_url: str, manual_link: str) -> Dict[str, Any]:
+        """调用 /api/sub/down；捕获 403/wechatRequired 并转成明确的公众号验证提示。"""
+        try:
+            return self.fetcher.post_json(api_url, payload, referer=down_url)
+        except ValueError as exc:
+            if _subhd_wechat_required_text(str(exc)):
+                raise ValueError(_subhd_wechat_message(manual_link)) from exc
+            raise
+
     def download(self, result: Dict[str, Any], captcha_code: str = "") -> Tuple[str, bytes]:
         page_url = str(result.get("page_url") or result.get("download_url") or "").replace("subhd-page:", "", 1)
         if not page_url:
@@ -370,10 +459,15 @@ class SubHDProvider(BaseSubtitleProvider):
         down_status, down_text, down_final_url = self.fetcher.get_text(down_url, referer=page_url)
         payload = {"sid": sid, "cap": captcha_code or ""}
         api_url = f"{self.root_url}/api/sub/down"
-        data = self.fetcher.post_json(api_url, payload, referer=down_url)
+        manual_link = page_url or f"{self.root_url}/a/{sid}"
+        data = self._post_down_api(api_url, payload, down_url=down_url, manual_link=manual_link)
+        if _subhd_wechat_required(data):
+            raise ValueError(_subhd_wechat_message(manual_link))
         if data.get("pass") is False and not payload["cap"]:
             payload["cap"] = SubHDSvgCaptchaSolver().solve(str(data.get("msg") or ""))
-            data = self.fetcher.post_json(api_url, payload, referer=down_url)
+            data = self._post_down_api(api_url, payload, down_url=down_url, manual_link=manual_link)
+            if _subhd_wechat_required(data):
+                raise ValueError(_subhd_wechat_message(manual_link))
         if not data.get("success"):
             raise ValueError("SubHD 下载验证码校验失败或接口未返回下载地址")
         file_url = self._extract_api_download_url(data)

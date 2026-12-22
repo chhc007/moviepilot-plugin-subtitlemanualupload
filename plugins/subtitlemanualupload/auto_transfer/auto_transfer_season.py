@@ -5,10 +5,133 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import json
+import re
 import shutil
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..online.online_subtitle import build_search_keywords
+
+
+# 整季包判定门槛：解析出的字幕必须能映射到 ≥2 个不同集数才算整季包。
+SEASON_PACKAGE_MIN_EPISODES = 2
+
+# 合集范围标识（01-13 / 全集 / 全13话），命中则不能当作单一集号使用。
+_EPISODE_SPAN_RE = re.compile(r"(?<![\dA-Za-z])(?:ep|e)?0*(\d{1,3})\s*[-~～—]\s*(?:ep|e)?0*(\d{1,3})(?![\dA-Za-z])", re.I)
+_FULL_SERIES_RE = re.compile(r"全集|合集|全\s*(\d{1,3})\s*[集话話]|complete|season\s*pack", re.I)
+
+# 单集号提取（强信号，按优先级）：SxxExx / NxM / 第N集 / EPxx / (12)
+_EPISODE_PATTERNS = [
+    re.compile(r"(?i)\bS\d{1,2}[\s._-]*E(\d{1,3})\b"),
+    re.compile(r"(?i)\b\d{1,2}x(\d{1,3})\b"),
+    re.compile(r"第\s*(\d{1,3})\s*[集话話]"),
+    re.compile(r"(?i)(?:^|[\s._\-\[\(【])(?:ep|e)\.?\s*0*(\d{1,3})(?=[\s._\-\]\)】]|$)"),
+    re.compile(r"[\(（\[]\s*(?:ep)?\s*0*(\d{1,3})\s*[\)）\]]", re.I),
+]
+# 弱信号（末尾数字 / 独立短数字）：限制上限并排除编解码/分辨率类技术数字，
+# 避免 Movie.H.264.ass / Movie.720.ass 这类文件名被误判成集号
+_WEAK_EPISODE_PATTERNS = [
+    re.compile(r"(?:^|[\s._\-])0*(\d{1,3})$"),
+    re.compile(r"(?<![\dA-Za-z])0*(\d{1,3})(?![\dA-Za-z])"),
+]
+_WEAK_EPISODE_MAX = 199
+_TECHNICAL_NUMBERS = {24, 25, 30, 44, 48, 50, 60, 144, 240, 264, 265, 480, 576, 720, 768}
+
+
+def episode_span_from_text(text: Any) -> Tuple[int, int]:
+    """识别合集范围（01-13 / 全集 / 全13话），返回 (start, end)；不是合集返回 (0, 0)。"""
+    value = str(text or "")
+    match = _EPISODE_SPAN_RE.search(value)
+    if match:
+        try:
+            start, end = int(match.group(1)), int(match.group(2))
+        except Exception:
+            start, end = 0, 0
+        if start and end and end > start and end <= 999:
+            return start, end
+    full = _FULL_SERIES_RE.search(value)
+    if full:
+        try:
+            count = int(full.group(1) or 0)
+        except Exception:
+            count = 0
+        return (1, count) if count > 0 else (1, 999)
+    return 0, 0
+
+
+def episode_number_from_subtitle_name(name: Any) -> int:
+    """从字幕文件名提取单一集号；合集/范围字幕或提取不到时返回 0。"""
+    text = str(name or "").strip()
+    if not text:
+        return 0
+    stem = Path(text).stem or text
+    start, end = episode_span_from_text(stem)
+    if start and end:
+        return 0
+    for pattern in _EPISODE_PATTERNS:
+        match = pattern.search(stem)
+        if not match:
+            continue
+        try:
+            episode = int(match.group(1))
+        except Exception:
+            continue
+        if 0 < episode <= 999:
+            return episode
+    for pattern in _WEAK_EPISODE_PATTERNS:
+        match = pattern.search(stem)
+        if not match:
+            continue
+        try:
+            episode = int(match.group(1))
+        except Exception:
+            continue
+        if 0 < episode <= _WEAK_EPISODE_MAX and episode not in _TECHNICAL_NUMBERS:
+            return episode
+    return 0
+
+
+def episode_number_for_prepared_item(item: Any) -> int:
+    """prepared_upload / manifest item 的集号：显式 episode 字段优先，其次按名称提取。"""
+    if not isinstance(item, dict):
+        return 0
+    try:
+        declared = int(item.get("episode") or 0)
+    except Exception:
+        declared = 0
+    if declared > 0:
+        return declared
+    for field in ("source_name", "online_title"):
+        episode = episode_number_from_subtitle_name(item.get(field))
+        if episode > 0:
+            return episode
+    return 0
+
+
+def season_package_gate(entries: List[Dict[str, Any]], prepared_uploads: List[Dict[str, Any]]) -> Tuple[bool, str]:
+    """整季包判定门槛：≥2 个不同集数，且集数落在本次入库 entries 的集数集合内。"""
+    episodes = sorted(
+        {
+            episode
+            for episode in (episode_number_for_prepared_item(item) for item in prepared_uploads or [])
+            if episode > 0
+        }
+    )
+    if len(episodes) < SEASON_PACKAGE_MIN_EPISODES:
+        return False, f"候选非整季包（仅 {len(episodes)} 集），拒绝按整季包写入"
+    entry_episodes = set()
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            episode = int(entry.get("episode") or 0)
+        except Exception:
+            episode = 0
+        if episode > 0:
+            entry_episodes.add(episode)
+    if entry_episodes and not set(episodes) <= entry_episodes:
+        outside = sorted(set(episodes) - entry_episodes)
+        return False, f"候选整季包集数与当前入库集数不匹配（多出 {len(outside)} 集），拒绝按整季包写入"
+    return True, ""
 
 
 @dataclass(frozen=True)
@@ -53,31 +176,50 @@ class AutoTransferSeasonCache:
         entries: List[Dict[str, Any]],
         prepared_uploads: List[Dict[str, Any]],
         selected_result: Dict[str, Any],
-    ) -> None:
+    ) -> bool:
+        """写入整季包缓存；不满足整季包门槛（≥2 集且落在入库集数内）时绝不写 manifest。"""
         owner = self._owner
         if not entries or not prepared_uploads:
-            return
+            return False
         cache_key = self.cache_key(entries[0])
         if not cache_key:
-            return
-        cache_dir = self.cache_dir(cache_key)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        manifest_items = []
+            return False
+        ready_items: List[Tuple[Dict[str, Any], Path]] = []
         for item in prepared_uploads:
             source_path = Path(owner._normalize_text(item.get("stored_path")))
             if not source_path.is_file():
                 continue
+            ready_items.append((item, source_path))
+        if not ready_items:
+            return False
+        gate_ok, gate_reason = season_package_gate(entries, [item for item, _ in ready_items])
+        if not gate_ok:
+            self._logger.info("[SubtitleManualUpload] 整季字幕包缓存跳过写入: %s", gate_reason)
+            return False
+        cache_dir = self.cache_dir(cache_key)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        manifest_items = []
+        manifest_episodes: set[int] = set()
+        for item, source_path in ready_items:
             stored_name = f"{item.get('upload_id')}{source_path.suffix.lower()}"
             target_path = cache_dir / stored_name
             shutil.copyfile(source_path, target_path)
+            episode = episode_number_for_prepared_item(item)
+            if episode > 0:
+                manifest_episodes.add(episode)
             manifest_items.append(
                 {
                     **item,
                     "stored_path": str(target_path),
+                    "episode": episode,
+                    "episode_hints": {
+                        "source_name": owner._normalize_text(item.get("source_name")),
+                        "online_title": owner._normalize_text(item.get("online_title")),
+                    },
                 }
             )
         if not manifest_items:
-            return
+            return False
         payload = {
             "key": cache_key,
             "title": entries[0].get("title"),
@@ -86,16 +228,56 @@ class AutoTransferSeasonCache:
             "provider": selected_result.get("provider"),
             "source_title": selected_result.get("title"),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "subtitle_count": len(manifest_items),
+            "episode_count": len(manifest_episodes),
             "items": manifest_items,
         }
         try:
             (cache_dir / "manifest.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         except Exception as exc:
             self._logger.warning("[SubtitleManualUpload] 写入整季字幕包缓存失败: %s", exc)
+            return False
         owner._auto_season_package_cache[cache_key] = payload
         owner._auto_season_package_cache.move_to_end(cache_key)
         while len(owner._auto_season_package_cache) > 50:
             owner._auto_season_package_cache.popitem(last=False)
+        return True
+
+    def _valid_cache_payload(self, payload: Any, cache_key: str) -> Optional[Dict[str, Any]]:
+        """校验整季包缓存：必须覆盖 ≥2 个不同集数且 item 有可用集号，历史坏缓存一律无效。"""
+        owner = self._owner
+        if not isinstance(payload, dict):
+            return None
+        payload_key = owner._normalize_text(payload.get("key"))
+        if payload_key and payload_key != cache_key:
+            return None
+        try:
+            declared_count = int(payload.get("subtitle_count") or 0)
+        except Exception:
+            declared_count = 0
+        if declared_count and declared_count < SEASON_PACKAGE_MIN_EPISODES:
+            return None
+        items: List[Dict[str, Any]] = []
+        for raw in payload.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            if not Path(owner._normalize_text(raw.get("stored_path"))).is_file():
+                continue
+            episode = episode_number_for_prepared_item(raw)
+            if episode <= 0:
+                # 没有可用集号的缓存 item 无法按集映射，直接丢弃
+                continue
+            items.append({**raw, "episode": episode})
+        if len(items) < SEASON_PACKAGE_MIN_EPISODES:
+            return None
+        episodes = {item["episode"] for item in items}
+        if len(episodes) < SEASON_PACKAGE_MIN_EPISODES:
+            return None
+        normalized = dict(payload)
+        normalized["items"] = items
+        normalized["subtitle_count"] = len(items)
+        normalized["episode_count"] = len(episodes)
+        return normalized
 
     def load_cache(self, entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         owner = self._owner
@@ -104,7 +286,13 @@ class AutoTransferSeasonCache:
             return None
         cached = (owner._auto_season_package_cache or OrderedDict()).get(cache_key)
         if cached:
-            return cached
+            normalized = self._valid_cache_payload(cached, cache_key)
+            if normalized:
+                owner._auto_season_package_cache[cache_key] = normalized
+                return normalized
+            # 内存里残留的历史坏缓存同样不得再用
+            owner._auto_season_package_cache.pop(cache_key, None)
+            return None
         manifest = self.cache_dir(cache_key) / "manifest.json"
         if not manifest.is_file():
             return None
@@ -113,25 +301,42 @@ class AutoTransferSeasonCache:
         except Exception as exc:
             self._logger.warning("[SubtitleManualUpload] 读取整季字幕包缓存失败: %s", exc)
             return None
-        items = [
-            item
-            for item in payload.get("items") or []
-            if isinstance(item, dict) and Path(owner._normalize_text(item.get("stored_path"))).is_file()
-        ]
-        if not items:
+        normalized = self._valid_cache_payload(payload, cache_key)
+        if not normalized:
+            self._logger.info(
+                "[SubtitleManualUpload] 整季字幕包缓存无效（集数覆盖不足或缺少可用集号），已忽略 key=%s",
+                cache_key,
+            )
             return None
-        payload["items"] = items
-        owner._auto_season_package_cache[cache_key] = payload
+        owner._auto_season_package_cache[cache_key] = normalized
         owner._auto_season_package_cache.move_to_end(cache_key)
-        return payload
+        return normalized
 
     def write_from_cache(self, entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """按集号把整季包缓存 item 映射到同集号的 entry（禁止位置兜底，映射不上就跳过该 entry）。"""
         owner = self._owner
         if not entries:
             return {"status": "skipped", "reason": "没有待处理目标", "written_by_target": {}}
         cached = self._collaborators.load_cache(entries[0])
         if not cached:
             return {"status": "skipped", "reason": "没有整季字幕包缓存", "written_by_target": {}}
+        cached_episodes = {
+            int(item.get("episode") or 0)
+            for item in cached.get("items") or []
+            if int(item.get("episode") or 0) > 0
+        }
+        entry_episodes = {
+            owner._safe_int(entry.get("episode"), 0)
+            for entry in entries
+            if owner._safe_int(entry.get("episode"), 0) > 0
+        }
+        if cached_episodes and entry_episodes and not (cached_episodes & entry_episodes):
+            return {
+                "status": "skipped",
+                "reason": "整季包缓存集数与当前入库集数不匹配",
+                "written_by_target": {},
+                "from_cache": True,
+            }
         session_id = owner._hash_text(f"auto-season-cache|{datetime.now().isoformat()}|{cached.get('key')}")[:16]
         session_dir = owner.services.upload_session().get_session_root() / session_id
         session_dir.mkdir(parents=True, exist_ok=True)
@@ -217,6 +422,17 @@ class AutoTransferSeasonCache:
                     prepared_uploads.extend(extracted)
                 if not prepared_uploads:
                     last_reason = "整季结果未解析到字幕文件"
+                    continue
+                # 整季包门槛：单集结果（迅雷单文件等）永远不是整季包，不写缓存、不写盘
+                gate_ok, gate_reason = season_package_gate(entries, prepared_uploads)
+                if not gate_ok:
+                    last_reason = gate_reason
+                    self._logger.info(
+                        "[SubtitleManualUpload] 整季包候选被拒绝 provider=%s result=%s reason=%s",
+                        selected.get("provider"),
+                        selected.get("title"),
+                        gate_reason,
+                    )
                     continue
                 self._collaborators.store_cache(entries, prepared_uploads, selected)
                 write_result = self._collaborators.write_prepared_uploads_for_entries(

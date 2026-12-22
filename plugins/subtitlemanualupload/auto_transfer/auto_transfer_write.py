@@ -10,6 +10,14 @@ from ..catalog.target_resolver import (
     auto_fill_missing_targets as fill_missing_target_ids,
     suggest_target as suggest_target_id,
 )
+from .auto_transfer_season import episode_number_for_prepared_item
+
+
+def _field_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except Exception:
+        return default
 
 
 @dataclass(frozen=True)
@@ -52,20 +60,50 @@ class AutoTransferWriteStrategy:
             except Exception:
                 raw_bytes = b""
             language_profile = self._collaborators.detect_language_profile(prepared.get("source_name", ""), raw_bytes)
+            explicit_episode = episode_number_for_prepared_item(prepared)
+            target_id = suggest_target_id(prepared, targets, extract_episode_hint=owner._extract_episode_hint)
+            if explicit_episode:
+                # 明确带集号（manifest episode 字段 / 文件名集号）→ 只能映射到同集号的 target
+                hint = owner._extract_episode_hint(prepared.get("source_name") or "") or {}
+                target_id = self._target_id_for_episode(
+                    targets,
+                    explicit_episode,
+                    season=_field_int(hint.get("season"), 0),
+                )
             items.append(
                 {
                     "upload_id": prepared["upload_id"],
                     "source_name": prepared.get("source_name", ""),
                     "archive_name": prepared.get("archive_name", ""),
                     "ext": prepared.get("ext") or Path(prepared.get("source_name", "")).suffix.lower() or ".srt",
-                    "target_id": suggest_target_id(prepared, targets, extract_episode_hint=owner._extract_episode_hint),
+                    "target_id": target_id,
+                    "explicit_episode": explicit_episode,
+                    # 带明确集号的 item 禁止位置兜底（1:1 塞给未知集号的 entry）
+                    "episode_locked": bool(explicit_episode),
                     "detected_label": language_profile["label"],
                     "language_suffix": language_profile["suffix"],
                     "online_source": prepared.get("online_source", ""),
                 }
             )
-        fill_missing_target_ids(items, targets, extract_episode_hint=owner._extract_episode_hint)
+        fill_items = [item for item in items if not item.get("episode_locked")]
+        fill_missing_target_ids(fill_items, targets, extract_episode_hint=owner._extract_episode_hint)
         return items
+
+    def _target_id_for_episode(
+        self,
+        targets: List[Dict[str, Any]],
+        episode: int,
+        *,
+        season: int = 0,
+    ) -> Optional[str]:
+        for target in targets or []:
+            if _field_int(target.get("episode"), 0) != episode:
+                continue
+            target_season = _field_int(target.get("season"), 0)
+            if season and target_season and season != target_season:
+                continue
+            return target.get("id")
+        return None
 
     def select_subtitle_items(
         self,
@@ -124,18 +162,31 @@ class AutoTransferWriteStrategy:
         target_entry_map = {owner._normalize_text(entry.get("id")): entry for entry in target_entries}
         force_low_confidence = any(bool(entry.get("_force_timeline_write")) for entry in target_entries)
         upload_map = {item["upload_id"]: item for item in prepared_uploads if item.get("upload_id")}
-        chosen_items = [
-            item
-            for item in self._collaborators.select_subtitle_items(prepared_uploads, targets)
-            if owner._normalize_text(item.get("target_id")) in target_entry_map
-        ]
+        chosen_items: List[Dict[str, Any]] = []
+        rejected_count = 0
+        for item in self._collaborators.select_subtitle_items(prepared_uploads, targets):
+            target_id = owner._normalize_text(item.get("target_id"))
+            if target_id not in target_entry_map:
+                continue
+            explicit_episode = _field_int(item.get("explicit_episode"), 0)
+            entry_episode = _field_int(target_entry_map[target_id].get("episode"), 0)
+            if explicit_episode and entry_episode and explicit_episode != entry_episode:
+                # 明确集号与目标 entry 集数不一致 → 拒绝写入该 target（不允许「差不多就写」）
+                rejected_count += 1
+                continue
+            chosen_items.append(item)
         used_targets = {owner._normalize_text(item.get("target_id")) for item in chosen_items}
         if not chosen_items:
             return {
                 "status": "skipped",
-                "reason": "整季包未能匹配到当前入库集数",
+                "reason": (
+                    "整季包字幕集号与目标集数不一致，已拒绝写入"
+                    if rejected_count
+                    else "整季包未能匹配到当前入库集数"
+                ),
                 "written_by_target": {},
                 "prepared_count": len(prepared_uploads),
+                "rejected_count": rejected_count,
             }
 
         missing_target_ids = [
@@ -226,6 +277,7 @@ class AutoTransferWriteStrategy:
             "ai_count": len(ai_by_target),
             "completed_count": total_completed,
             "prepared_count": len(prepared_uploads),
+            "rejected_count": rejected_count,
             "simplified_count": simplified_count,
             "missing_target_ids": missing_target_ids,
             "coverage_complete": coverage_complete,

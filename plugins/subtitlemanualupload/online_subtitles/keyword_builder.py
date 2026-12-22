@@ -128,7 +128,39 @@ def build_search_keywords(media: Dict[str, Any], targets: List[Dict[str, Any]], 
         if year:
             keywords.extend([f"{item} {year}" for item in search_titles[:5]])
         keywords.extend(search_titles[:5])
-    return _unique_keywords([item for item in keywords if item])
+    unique = _unique_keywords([item for item in keywords if item])
+    return _append_depunctuated_keywords(unique, search_titles)
+
+
+_KEYWORD_PUNCTUATION_RE = re.compile(r"[！!？?：:，,、·。\.\-—~～…\"'“”‘’]+")
+KEYWORD_MAX_LENGTH = 8
+
+
+def _depunctuated_variant(title: Any) -> str:
+    """标题去标点变体（「天使的心跳！」→「天使的心跳」）；无标点返回空串。"""
+    value = str(title or "").strip()
+    if not value or not _KEYWORD_PUNCTUATION_RE.search(value):
+        return ""
+    variant = re.sub(r"\s+", " ", _KEYWORD_PUNCTUATION_RE.sub(" ", value)).strip()
+    if not variant or variant == value:
+        return ""
+    return variant
+
+
+def _append_depunctuated_keywords(keywords: List[str], titles: List[str], *, max_length: int = KEYWORD_MAX_LENGTH) -> List[str]:
+    """去标点变体排在原关键词之后；必要时压缩原关键词尾部以保证总长 ≤ max_length。"""
+    variants: List[str] = []
+    seen = {item.lower() for item in keywords}
+    for title in titles:
+        variant = _depunctuated_variant(title)
+        if not variant or variant.lower() in seen:
+            continue
+        seen.add(variant.lower())
+        variants.append(variant)
+    if not variants:
+        return keywords
+    kept = keywords[: max(0, max_length - len(variants))]
+    return kept + variants[:max_length]
 
 
 def _clean_tv_basename_keyword(value: Any) -> str:

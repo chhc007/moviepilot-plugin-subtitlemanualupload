@@ -385,6 +385,7 @@ def auto_fill_missing_targets(
         item
         for item in preview_items
         if not item.get("target_id")
+        and not item.get("episode_locked")
         and not extract_episode_hint(item.get("source_name") or "")
     ]
     if not unresolved:

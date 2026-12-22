@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
+import subprocess
 
 from ..clients import *  # noqa: F401,F403
 from ..keyword_builder import *  # noqa: F401,F403
@@ -9,6 +12,11 @@ from ..language import *  # noqa: F401,F403
 from ..matcher import *  # noqa: F401,F403
 from ..models import *  # noqa: F401,F403
 from ..shared import *  # noqa: F401,F403
+from ..subtitle_validate import (
+    DAMAGED_SUBTITLE_MESSAGE,
+    looks_damaged_title,
+    validate_subtitle_content,
+)
 from .base import BaseSubtitleProvider
 
 
@@ -73,6 +81,62 @@ def _convert_subtitle_encoding(content: bytes, filename: str = "") -> bytes:
     return text.lstrip("\ufeff").encode("utf-8")
 
 
+# 迅雷接口的垃圾条目标识：语言未知 + 时长为 0（毫秒）
+THUNDER_UNKNOWN_LANGUAGES = {"未知语言", "未知", "unknown", "n/a", "-"}
+
+# 时长吻合/偏差的评分微调（与本地视频时长比较，秒）
+THUNDER_DURATION_MATCH_SECONDS = 10
+THUNDER_DURATION_MATCH_BONUS = 12
+THUNDER_DURATION_FAR_SECONDS = 180
+THUNDER_DURATION_FAR_PENALTY = -25
+
+
+def probe_video_duration(path: str) -> float:
+    """用 ffprobe 读取本地视频时长（秒）；拿不到就返回 0.0，不抛异常。"""
+    try:
+        completed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+            timeout=8,
+        )
+        payload = json.loads(completed.stdout or "{}")
+        value = float((payload.get("format") or {}).get("duration") or 0)
+        return value if value > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _thunder_languages(value: Any) -> list[str]:
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, (list, tuple, set)):
+        values = list(value)
+    else:
+        values = []
+    return [str(lang or "").strip() for lang in values if str(lang or "").strip()]
+
+
+def _thunder_duration_ms(value: Any) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except Exception:
+        return None
+
+
 class ThunderProvider(BaseSubtitleProvider):
     provider_id = "thunder"
     display_name = "迅雷影音"
@@ -99,10 +163,17 @@ class ThunderProvider(BaseSubtitleProvider):
         目标文件名（含发布组标记）作为补充关键词。
         """
         local_cid = self._local_cid(targets)
+        local_duration = self._local_duration(targets)
         results: List[OnlineSubtitleResult] = []
         seen_ids: set[str] = set()
         for keyword in keywords:
-            found = self._build_results(self._api_search(keyword), keyword, targets, local_cid=local_cid)
+            found = self._build_results(
+                self._api_search(keyword),
+                keyword,
+                targets,
+                local_cid=local_cid,
+                local_duration=local_duration,
+            )
             for item in found:
                 if item.result_id in seen_ids:
                     continue
@@ -116,7 +187,13 @@ class ThunderProvider(BaseSubtitleProvider):
                 filename = str(target.get("basename") or target.get("filename") or "").strip()
                 if not filename:
                     continue
-                found = self._build_results(self._api_search(filename), filename, targets, local_cid=local_cid)
+                found = self._build_results(
+                    self._api_search(filename),
+                    filename,
+                    targets,
+                    local_cid=local_cid,
+                    local_duration=local_duration,
+                )
                 if found:
                     results = found
                     break
@@ -161,6 +238,16 @@ class ThunderProvider(BaseSubtitleProvider):
         data = payload.get("data")
         return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
+    def _local_duration(self, targets: List[Dict[str, Any]]) -> float:
+        for target in targets or []:
+            path = str(target.get("path") or "").strip()
+            if not path or "://" in path or not os.path.isfile(path):
+                continue
+            duration = probe_video_duration(path)
+            if duration > 0:
+                return duration
+        return 0.0
+
     def _build_results(
         self,
         items: List[Dict[str, Any]],
@@ -168,17 +255,28 @@ class ThunderProvider(BaseSubtitleProvider):
         targets: List[Dict[str, Any]],
         *,
         local_cid: str = "",
+        local_duration: Optional[float] = None,
     ) -> List[OnlineSubtitleResult]:
-        results: List[OnlineSubtitleResult] = []
+        video_duration = self._local_duration(targets) if local_duration is None else float(local_duration or 0)
+        ranked: List[Tuple[Tuple[int, float, int, int], OnlineSubtitleResult]] = []
+        index_by_title: Dict[str, int] = {}
         for item in items:
             url = str(item.get("url") or "").strip()
             title = str(item.get("name") or item.get("simple_name") or "").strip()
             ext = _thunder_format(item.get("ext"))
             if not url or not title or ext not in THUNDER_FORMATS:
                 continue
+            # 垃圾条目过滤：标题损坏 / 语言只有「未知语言」或为空 / 时长 <= 0
+            if looks_damaged_title(title):
+                continue
+            languages = _thunder_languages(item.get("languages"))
+            if not languages or all(str(lang).lower() in THUNDER_UNKNOWN_LANGUAGES for lang in languages):
+                continue
+            duration_ms = _thunder_duration_ms(item.get("duration"))
+            if duration_ms is not None and duration_ms <= 0:
+                continue
             cid = str(item.get("cid") or item.get("gcid") or "").strip().upper()
             cid_hit = bool(local_cid and cid and cid == local_cid)
-            languages = [str(lang or "").strip() for lang in (item.get("languages") or []) if str(lang or "").strip()]
             language_text = " ".join([title, " ".join(languages), str(item.get("simple_name") or "")])
             language_label = _guess_language_label(language_text) or ("简体" if "默认" in languages else "")
             language_category = _language_category_from_text(language_text or language_label)
@@ -188,33 +286,58 @@ class ThunderProvider(BaseSubtitleProvider):
                 # CID 完全命中时保留（同一文件对应的字幕，身份校验可能因命名差异误判）
                 if not cid_hit:
                     continue
-            results.append(
-                OnlineSubtitleResult(
-                    provider=self.provider_id,
-                    provider_label=self.display_name,
-                    # 迅雷接口返回的 url 里已含 cid 文件名，用它做稳定 result_id
-                    result_id=cid or url.rsplit("/", 1)[-1],
-                    title=title,
-                    page_url=url,
-                    download_url=url,
-                    language=language_label,
-                    language_category=language_category,
-                    format=_guess_subtitle_format(" ".join([title, ext])),
-                    season=season,
-                    episode=episode,
-                    score=assessment["score"] + (40 if cid_hit else 0),
-                    source=self.display_name,
-                    note="迅雷影音 CID 精确匹配" if cid_hit else "通过迅雷影音接口搜索",
-                    downloadable=True,
-                    relevance_status=assessment["relevance_status"],
-                    region_bucket=_region_bucket({}, targets),
-                    query_plan=_query_plan_for_keyword(keyword, targets)["label"],
-                    identity_status=assessment["identity_status"],
-                    reject_reason=assessment["reject_reason"],
-                    match_detail=assessment["match_detail"],
-                )
+            duration_seconds = (duration_ms / 1000.0) if duration_ms else 0.0
+            duration_diff = (
+                abs(duration_seconds - video_duration) if (duration_seconds and video_duration) else None
             )
-        return _dedupe_results(results)
+            score = assessment["score"] + (40 if cid_hit else 0)
+            note_parts = ["迅雷影音 CID 精确匹配" if cid_hit else "通过迅雷影音接口搜索"]
+            if duration_diff is not None:
+                if duration_diff <= THUNDER_DURATION_MATCH_SECONDS:
+                    score += THUNDER_DURATION_MATCH_BONUS
+                    note_parts.append("时长吻合")
+                elif duration_diff > THUNDER_DURATION_FAR_SECONDS:
+                    score += THUNDER_DURATION_FAR_PENALTY
+                    note_parts.append("时长偏差较大")
+            result = OnlineSubtitleResult(
+                provider=self.provider_id,
+                provider_label=self.display_name,
+                # 迅雷接口返回的 url 里已含 cid 文件名，用它做稳定 result_id
+                result_id=cid or url.rsplit("/", 1)[-1],
+                title=title,
+                page_url=url,
+                download_url=url,
+                language=language_label,
+                language_category=language_category,
+                format=_guess_subtitle_format(" ".join([title, ext])),
+                season=season,
+                episode=episode,
+                score=score,
+                source=self.display_name,
+                note=" · ".join(note_parts),
+                downloadable=True,
+                relevance_status=assessment["relevance_status"],
+                region_bucket=_region_bucket({}, targets),
+                query_plan=_query_plan_for_keyword(keyword, targets)["label"],
+                identity_status=assessment["identity_status"],
+                reject_reason=assessment["reject_reason"],
+                match_detail=assessment["match_detail"],
+            )
+            # 同名多 CID 去重：CID 命中 > 时长更近 > 语言已知 > 分数
+            rank = (
+                1 if cid_hit else 0,
+                -duration_diff if duration_diff is not None else -10 ** 6,
+                1 if language_label else 0,
+                score,
+            )
+            title_key = title.lower()
+            existing = index_by_title.get(title_key)
+            if existing is None:
+                index_by_title[title_key] = len(ranked)
+                ranked.append((rank, result))
+            elif rank > ranked[existing][0]:
+                ranked[existing] = (rank, result)
+        return _dedupe_results([result for _, result in ranked])
 
     def download(self, result: Dict[str, Any], captcha_code: str = "") -> Tuple[str, bytes]:
         download_url = str(result.get("download_url") or result.get("page_url") or "").strip()
@@ -224,6 +347,13 @@ class ThunderProvider(BaseSubtitleProvider):
         if self._looks_like_html(content, filename):
             raise ValueError("迅雷影音返回了网页而不是字幕文件")
         content = _convert_subtitle_encoding(content, filename)
+        # 下载内容校验：坏字幕（缺 [Events]/Dialogue、乱码头部等）不能当成功返回
+        validate_subtitle_content(
+            filename,
+            content,
+            fallback_ext=_thunder_format(result.get("format")),
+            damaged_message=DAMAGED_SUBTITLE_MESSAGE,
+        )
         logger.info(
             "[SubtitleManualUpload] 迅雷影音字幕下载完成 host=%s size=%s",
             _host(final_url),
